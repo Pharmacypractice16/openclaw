@@ -69,7 +69,8 @@ export function resolveTelegramThreadSpec(params: {
  * @returns API params object or undefined if thread_id should be omitted
  */
 export function buildTelegramThreadParams(thread?: TelegramThreadSpec | null) {
-  if (thread?.id == null) {
+  // Guard: skip if no thread or invalid id (Telegram requires thread_id >= 1)
+  if (!thread?.id || thread.id < 1) {
     return undefined;
   }
   const normalized = Math.trunc(thread.id);

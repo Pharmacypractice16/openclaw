@@ -54,14 +54,11 @@ describe("buildTelegramThreadParams", () => {
     expect(buildTelegramThreadParams({ id: 1.9, scope: "dm" })).toBeUndefined();
   });
 
-  it("handles thread id 0 for non-dm scopes", () => {
-    // id=0 should be included for forum and none scopes (not falsy)
-    expect(buildTelegramThreadParams({ id: 0, scope: "forum" })).toEqual({
-      message_thread_id: 0,
-    });
-    expect(buildTelegramThreadParams({ id: 0, scope: "none" })).toEqual({
-      message_thread_id: 0,
-    });
+  it("rejects thread id < 1 (Telegram requires thread_id >= 1)", () => {
+    expect(buildTelegramThreadParams({ id: 0, scope: "forum" })).toBeUndefined();
+    expect(buildTelegramThreadParams({ id: -1, scope: "forum" })).toBeUndefined();
+    expect(buildTelegramThreadParams({ id: 0, scope: "dm" })).toBeUndefined();
+    expect(buildTelegramThreadParams({ id: -5, scope: "none" })).toBeUndefined();
   });
 
   it("normalizes thread ids to integers", () => {

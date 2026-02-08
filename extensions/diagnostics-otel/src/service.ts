@@ -1,18 +1,28 @@
 import type { SeverityNumber } from "@opentelemetry/api-logs";
+import type { ExportResult } from "@opentelemetry/core";
 import type { DiagnosticEventPayload, OpenClawPluginService } from "openclaw/plugin-sdk";
-import { metrics, trace, SpanStatusCode } from "@opentelemetry/api";
+import { metrics, trace, SpanKind, SpanStatusCode } from "@opentelemetry/api";
+import { hrTimeToMilliseconds } from "@opentelemetry/core";
 import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-http";
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
-import { Resource } from "@opentelemetry/resources";
+import { resourceFromAttributes } from "@opentelemetry/resources";
 import { BatchLogRecordProcessor, LoggerProvider } from "@opentelemetry/sdk-logs";
 import { PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics";
 import { NodeSDK } from "@opentelemetry/sdk-node";
-import { ParentBasedSampler, TraceIdRatioBasedSampler } from "@opentelemetry/sdk-trace-base";
+import {
+  ParentBasedSampler,
+  TraceIdRatioBasedSampler,
+  type ReadableSpan,
+  type SpanExporter,
+} from "@opentelemetry/sdk-trace-base";
 import { SemanticResourceAttributes } from "@opentelemetry/semantic-conventions";
+import fs from "node:fs";
 import { onDiagnosticEvent, registerLogTransport } from "openclaw/plugin-sdk";
 
 const DEFAULT_SERVICE_NAME = "openclaw";
+const OTEL_DEBUG_ENV = "OPENCLAW_OTEL_DEBUG";
+const OTEL_DUMP_ENV = "OPENCLAW_OTEL_DUMP";
 
 function normalizeEndpoint(endpoint?: string): string | undefined {
   const trimmed = endpoint?.trim();
@@ -37,6 +47,107 @@ function resolveSampleRate(value: number | undefined): number | undefined {
     return undefined;
   }
   return value;
+}
+
+/** Map internal provider names to gen_ai.provider.name enum values. */
+function mapProviderName(provider?: string): string {
+  if (!provider) {
+    return "unknown";
+  }
+  const p = provider.toLowerCase();
+  if (p.includes("openai") || p === "orq") {
+    return "openai";
+  }
+  if (p.includes("anthropic") || p.includes("claude")) {
+    return "anthropic";
+  }
+  if (p.includes("google") || p.includes("gemini")) {
+    return "gcp.gemini";
+  }
+  if (p.includes("bedrock")) {
+    return "aws.bedrock";
+  }
+  if (p.includes("mistral")) {
+    return "mistral_ai";
+  }
+  if (p.includes("deepseek")) {
+    return "deepseek";
+  }
+  if (p.includes("groq")) {
+    return "groq";
+  }
+  if (p.includes("cohere")) {
+    return "cohere";
+  }
+  if (p.includes("perplexity")) {
+    return "perplexity";
+  }
+  return provider;
+}
+
+class LoggingTraceExporter implements SpanExporter {
+  #inner: SpanExporter;
+  #log: { info: (msg: string) => void };
+  #dumpPath?: string;
+  #dumpFailed = false;
+
+  constructor(inner: SpanExporter, log: { info: (msg: string) => void }, dumpPath?: string) {
+    this.#inner = inner;
+    this.#log = log;
+    this.#dumpPath = dumpPath;
+  }
+
+  export(spans: ReadableSpan[], resultCallback: (result: ExportResult) => void) {
+    const first = spans[0];
+    const details = first ? ` first=${first.name}` : "";
+    this.#log.info(`diagnostics-otel: exporting ${spans.length} spans.${details}`);
+    if (this.#dumpPath && !this.#dumpFailed) {
+      try {
+        for (const span of spans) {
+          const startMs = hrTimeToMilliseconds(span.startTime);
+          const endMs = hrTimeToMilliseconds(span.endTime);
+          const payload = {
+            ts: new Date().toISOString(),
+            name: span.name,
+            traceId: span.spanContext().traceId,
+            spanId: span.spanContext().spanId,
+            parentSpanId: span.parentSpanId,
+            kind: span.kind,
+            status: span.status,
+            attributes: span.attributes,
+            resource: span.resource?.attributes,
+            startTimeMs: startMs,
+            endTimeMs: endMs,
+            durationMs: endMs - startMs,
+          };
+          fs.appendFileSync(
+            this.#dumpPath,
+            `${JSON.stringify(payload, (_key, value) =>
+              typeof value === "bigint" ? Number(value) : value,
+            )}\n`,
+          );
+        }
+      } catch (err) {
+        this.#dumpFailed = true;
+        this.#log.info(`diagnostics-otel: failed to write dump file: ${String(err)}`);
+      }
+    }
+    try {
+      this.#inner.export(spans, resultCallback);
+    } catch (err) {
+      resultCallback({ code: 1, error: err as Error });
+    }
+  }
+
+  async shutdown() {
+    await this.#inner.shutdown();
+  }
+
+  async forceFlush() {
+    if (this.#inner.forceFlush) {
+      await this.#inner.forceFlush();
+    }
+  }
 }
 
 export function createDiagnosticsOtelService(): OpenClawPluginService {
@@ -65,6 +176,11 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
       const serviceName =
         otel.serviceName?.trim() || process.env.OTEL_SERVICE_NAME || DEFAULT_SERVICE_NAME;
       const sampleRate = resolveSampleRate(otel.sampleRate);
+      const debugExports = ["1", "true", "yes", "on"].includes(
+        (process.env[OTEL_DEBUG_ENV] ?? "").toLowerCase(),
+      );
+      const dumpPathRaw = process.env[OTEL_DUMP_ENV]?.trim();
+      const dumpPath = dumpPathRaw ? dumpPathRaw : undefined;
 
       const tracesEnabled = otel.traces !== false;
       const metricsEnabled = otel.metrics !== false;
@@ -72,8 +188,13 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
       if (!tracesEnabled && !metricsEnabled && !logsEnabled) {
         return;
       }
+      if (debugExports) {
+        ctx.logger.info(
+          `diagnostics-otel: debug enabled (traces=${tracesEnabled}, metrics=${metricsEnabled}, logs=${logsEnabled})`,
+        );
+      }
 
-      const resource = new Resource({
+      const resource = resourceFromAttributes({
         [SemanticResourceAttributes.SERVICE_NAME]: serviceName,
       });
 
@@ -81,10 +202,16 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
       const metricUrl = resolveOtelUrl(endpoint, "v1/metrics");
       const logUrl = resolveOtelUrl(endpoint, "v1/logs");
       const traceExporter = tracesEnabled
-        ? new OTLPTraceExporter({
-            ...(traceUrl ? { url: traceUrl } : {}),
-            ...(headers ? { headers } : {}),
-          })
+        ? (() => {
+            const base = new OTLPTraceExporter({
+              ...(traceUrl ? { url: traceUrl } : {}),
+              ...(headers ? { headers } : {}),
+            });
+            if (debugExports) {
+              return new LoggingTraceExporter(base, ctx.logger, dumpPath);
+            }
+            return base;
+          })()
         : undefined;
 
       const metricExporter = metricsEnabled
@@ -108,6 +235,14 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
           resource,
           ...(traceExporter ? { traceExporter } : {}),
           ...(metricReader ? { metricReader } : {}),
+          // DEBUG ONLY: keep the explicit processor available while validating exports.
+          // ...(traceExporter && debugExports
+          //   ? {
+          //       spanProcessor: new BatchSpanProcessor(traceExporter, {
+          //         scheduledDelayMillis: 1000,
+          //       }),
+          //     }
+          //   : {}),
           ...(sampleRate !== undefined
             ? {
                 sampler: new ParentBasedSampler({
@@ -205,20 +340,32 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
         description: "Run attempts",
       });
 
+      // GenAI semantic convention metrics (v1.38+)
+      const genAiOperationDuration = meter.createHistogram("gen_ai.client.operation.duration", {
+        unit: "s",
+        description: "GenAI operation duration",
+      });
+      const genAiTokenUsage = meter.createHistogram("gen_ai.client.token.usage", {
+        unit: "{token}",
+        description: "GenAI token usage",
+      });
+
       if (logsEnabled) {
         const logExporter = new OTLPLogExporter({
           ...(logUrl ? { url: logUrl } : {}),
           ...(headers ? { headers } : {}),
         });
-        logProvider = new LoggerProvider({ resource });
-        logProvider.addLogRecordProcessor(
-          new BatchLogRecordProcessor(
-            logExporter,
-            typeof otel.flushIntervalMs === "number"
-              ? { scheduledDelayMillis: Math.max(1000, otel.flushIntervalMs) }
-              : {},
-          ),
-        );
+        logProvider = new LoggerProvider({
+          resource,
+          processors: [
+            new BatchLogRecordProcessor(
+              logExporter,
+              typeof otel.flushIntervalMs === "number"
+                ? { scheduledDelayMillis: Math.max(1000, otel.flushIntervalMs) }
+                : {},
+            ),
+          ],
+        });
         const otelLogger = logProvider.getLogger("openclaw");
 
         stopLogTransport = registerLogTransport((logObj) => {
@@ -324,16 +471,20 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
         });
       }
 
+      const captureContent = otel.captureContent === true;
+
       const spanWithDuration = (
         name: string,
-        attributes: Record<string, string | number>,
+        attributes: Record<string, string | number | string[]>,
         durationMs?: number,
+        kind?: SpanKind,
       ) => {
         const startTime =
           typeof durationMs === "number" ? Date.now() - Math.max(0, durationMs) : undefined;
         const span = tracer.startSpan(name, {
           attributes,
           ...(startTime ? { startTime } : {}),
+          ...(kind !== undefined ? { kind } : {}),
         });
         return span;
       };
@@ -384,10 +535,36 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
           });
         }
 
+        // GenAI standard metrics (gen_ai_latest_experimental)
+        const opName = evt.operationName ?? "chat";
+        const genAiMetricAttrs = {
+          "gen_ai.operation.name": opName,
+          "gen_ai.provider.name": mapProviderName(evt.provider),
+          "gen_ai.request.model": evt.model ?? "unknown",
+        };
+        if (evt.durationMs) {
+          genAiOperationDuration.record(evt.durationMs / 1000, genAiMetricAttrs);
+        }
+        if (usage.input) {
+          genAiTokenUsage.record(usage.input, {
+            ...genAiMetricAttrs,
+            "gen_ai.token.type": "input",
+          });
+        }
+        if (usage.output) {
+          genAiTokenUsage.record(usage.output, {
+            ...genAiMetricAttrs,
+            "gen_ai.token.type": "output",
+          });
+        }
+
         if (!tracesEnabled) {
           return;
         }
-        const spanAttrs: Record<string, string | number> = {
+
+        // Dual-namespace span: openclaw.* + gen_ai.*
+        const spanAttrs: Record<string, string | number | string[]> = {
+          // Existing openclaw.* attributes
           ...attrs,
           "openclaw.sessionKey": evt.sessionKey ?? "",
           "openclaw.sessionId": evt.sessionId ?? "",
@@ -396,9 +573,45 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
           "openclaw.tokens.cache_read": usage.cacheRead ?? 0,
           "openclaw.tokens.cache_write": usage.cacheWrite ?? 0,
           "openclaw.tokens.total": usage.total ?? 0,
-        };
 
-        const span = spanWithDuration("openclaw.model.usage", spanAttrs, evt.durationMs);
+          // GenAI semantic convention attributes (v1.38+)
+          "gen_ai.operation.name": opName,
+          "gen_ai.provider.name": mapProviderName(evt.provider),
+          "gen_ai.request.model": evt.model ?? "unknown",
+          "gen_ai.usage.input_tokens": usage.input ?? 0,
+          "gen_ai.usage.output_tokens": usage.output ?? 0,
+        };
+        if (evt.responseModel) {
+          spanAttrs["gen_ai.response.model"] = evt.responseModel;
+        }
+        if (evt.responseId) {
+          spanAttrs["gen_ai.response.id"] = evt.responseId;
+        }
+        if (evt.finishReasons?.length) {
+          spanAttrs["gen_ai.response.finish_reasons"] = evt.finishReasons;
+        }
+        if (evt.sessionKey) {
+          spanAttrs["gen_ai.conversation.id"] = evt.sessionKey;
+        }
+
+        // Opt-in content capture
+        if (captureContent) {
+          if (evt.inputMessages) {
+            spanAttrs["gen_ai.input.messages"] = JSON.stringify(evt.inputMessages);
+          }
+          if (evt.outputMessages) {
+            spanAttrs["gen_ai.output.messages"] = JSON.stringify(evt.outputMessages);
+          }
+          if (evt.systemInstructions) {
+            spanAttrs["gen_ai.system_instructions"] = JSON.stringify(evt.systemInstructions);
+          }
+        }
+
+        const spanName = `${opName} ${evt.model ?? "unknown"}`;
+        const span = spanWithDuration(spanName, spanAttrs, evt.durationMs, SpanKind.CLIENT);
+        if (debugExports) {
+          ctx.logger.info(`diagnostics-otel: span created ${spanName}`);
+        }
         span.end();
       };
 
@@ -430,6 +643,9 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
           spanAttrs["openclaw.chatId"] = String(evt.chatId);
         }
         const span = spanWithDuration("openclaw.webhook.processed", spanAttrs, evt.durationMs);
+        if (debugExports) {
+          ctx.logger.info(`diagnostics-otel: span created openclaw.webhook.processed`);
+        }
         span.end();
       };
 
@@ -455,6 +671,9 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
           attributes: spanAttrs,
         });
         span.setStatus({ code: SpanStatusCode.ERROR, message: evt.error });
+        if (debugExports) {
+          ctx.logger.info(`diagnostics-otel: span created openclaw.webhook.error`);
+        }
         span.end();
       };
 
@@ -504,6 +723,9 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
         const span = spanWithDuration("openclaw.message.processed", spanAttrs, evt.durationMs);
         if (evt.outcome === "error") {
           span.setStatus({ code: SpanStatusCode.ERROR, message: evt.error });
+        }
+        if (debugExports) {
+          ctx.logger.info(`diagnostics-otel: span created openclaw.message.processed`);
         }
         span.end();
       };
@@ -559,11 +781,43 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
         spanAttrs["openclaw.ageMs"] = evt.ageMs;
         const span = tracer.startSpan("openclaw.session.stuck", { attributes: spanAttrs });
         span.setStatus({ code: SpanStatusCode.ERROR, message: "session stuck" });
+        if (debugExports) {
+          ctx.logger.info(`diagnostics-otel: span created openclaw.session.stuck`);
+        }
         span.end();
       };
 
       const recordRunAttempt = (evt: Extract<DiagnosticEventPayload, { type: "run.attempt" }>) => {
         runAttemptCounter.add(1, { "openclaw.attempt": evt.attempt });
+      };
+
+      const recordToolExecution = (
+        evt: Extract<DiagnosticEventPayload, { type: "tool.execution" }>,
+      ) => {
+        if (!tracesEnabled) {
+          return;
+        }
+        const spanAttrs: Record<string, string | number> = {
+          "gen_ai.operation.name": "execute_tool",
+          "gen_ai.tool.name": evt.toolName,
+          "gen_ai.tool.type": evt.toolType ?? "function",
+        };
+        if (evt.toolCallId) {
+          spanAttrs["gen_ai.tool.call.id"] = evt.toolCallId;
+        }
+        if (evt.channel) {
+          spanAttrs["openclaw.channel"] = evt.channel;
+        }
+
+        const spanName = `execute_tool ${evt.toolName}`;
+        const span = spanWithDuration(spanName, spanAttrs, evt.durationMs, SpanKind.INTERNAL);
+        if (evt.error) {
+          span.setStatus({ code: SpanStatusCode.ERROR, message: evt.error });
+        }
+        if (debugExports) {
+          ctx.logger.info(`diagnostics-otel: span created ${spanName}`);
+        }
+        span.end();
       };
 
       const recordHeartbeat = (
@@ -573,6 +827,9 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
       };
 
       unsubscribe = onDiagnosticEvent((evt: DiagnosticEventPayload) => {
+        if (debugExports) {
+          ctx.logger.info(`diagnostics-otel: event received ${evt.type}`);
+        }
         switch (evt.type) {
           case "model.usage":
             recordModelUsage(evt);
@@ -609,6 +866,9 @@ export function createDiagnosticsOtelService(): OpenClawPluginService {
             return;
           case "diagnostic.heartbeat":
             recordHeartbeat(evt);
+            return;
+          case "tool.execution":
+            recordToolExecution(evt);
             return;
         }
       });

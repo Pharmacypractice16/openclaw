@@ -1,13 +1,19 @@
-import { LitElement, html, css } from "lit";
+import { LitElement, html } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 
+interface IdleDeadline {
+  timeRemaining(): number;
+  didTimeout: boolean;
+}
+
 /**
- * LazyMount component
+ * LazyMount component with advanced performance optimizations.
  *
- * - Lazy mounts content when it enters the viewport (plus a margin).
- * - Never unmounts once mounted (preserves state/focus).
- * - Uses a static queue to limit simultaneous mounts (avoids jank on fast scroll).
- * - Renders a lightweight placeholder before mounting.
+ * Features:
+ * 1. Lazy mounting with reduced rootMargin (300px) to avoid burst loading.
+ * 2. Idle-time scheduling (requestIdleCallback) for mounting to prevent frame drops.
+ * 3. `content-visibility: auto` to optimize rendering of off-screen mounted content.
+ * 4. Persistent mounting (never unmounts) to preserve state/focus.
  */
 @customElement("lazy-mount")
 export class LazyMount extends LitElement {
@@ -18,49 +24,65 @@ export class LazyMount extends LitElement {
   label = "unknown";
 
   @property({ type: String })
-  minHeight = "150px"; // Default placeholder height
+  minHeight = "150px";
 
   @state()
   private hasAppeared = false;
 
   private observer: IntersectionObserver | null = null;
 
-  // -- Static Queue Management --
-  private static queue: LazyMount[] = [];
-  private static isProcessing = false;
+  // -- Global Idle Queue --
+  private static queue: (() => void)[] = [];
+  private static isScheduled = false;
 
-  private static enqueue(instance: LazyMount) {
-    this.queue.push(instance);
-    this.processQueue();
-  }
+  private static scheduleMount(task: () => void) {
+    this.queue.push(task);
 
-  private static processQueue() {
-    if (this.isProcessing) return;
-    this.isProcessing = true;
+    if (this.isScheduled) return;
+    this.isScheduled = true;
 
-    const processStep = () => {
-      if (this.queue.length === 0) {
-        this.isProcessing = false;
-        return;
+    const process = (deadline?: IdleDeadline) => {
+      const start = performance.now();
+
+      // Process items while time remains or budget isn't exceeded
+      while (this.queue.length > 0) {
+        if (deadline && deadline.timeRemaining() < 2) break; // Defensive 2ms buffer
+        if (!deadline && performance.now() - start > 8) break; // 8ms cap (half frame) in fallback
+
+        const nextTask = this.queue.shift();
+        if (nextTask) nextTask();
       }
 
-      // Process one item per frame to maintain 60fps
-      const instance = this.queue.shift();
-      if (instance) {
-        instance.performMount();
+      if (this.queue.length > 0) {
+        // Reschedule remainder
+        if ("requestIdleCallback" in window) {
+          (window as any).requestIdleCallback(process, { timeout: 200 });
+        } else {
+          requestAnimationFrame(() => process());
+        }
+      } else {
+        this.isScheduled = false;
       }
-
-      // Schedule next batch
-      requestAnimationFrame(processStep);
     };
 
-    requestAnimationFrame(processStep);
+    if ("requestIdleCallback" in window) {
+      (window as any).requestIdleCallback(process, { timeout: 200 });
+    } else {
+      requestAnimationFrame(() => process());
+    }
   }
-  // ---------------------------
+  // ----------------------
 
   connectedCallback() {
     super.connectedCallback();
-    // Defer observer setup slightly to avoid layout thrashing on init
+
+    // Apply critical CSS performance properties to host
+    this.style.display = "block";
+    this.style.contain = "layout paint style"; // strict containment
+    this.style.contentVisibility = "auto"; // Skip rendering work when off-screen
+    this.style.containIntrinsicSize = `auto ${this.minHeight}`; // Prevent scroll jump
+
+    // Defer observer
     requestAnimationFrame(() => {
       this.setupObserver();
     });
@@ -78,13 +100,16 @@ export class LazyMount extends LitElement {
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
           this.disconnectObserver();
-          // Instead of mounting immediately, add to queue
-          LazyMount.enqueue(this);
+
+          // Schedule mount via idle callback to avoid main-thread/scrolling jank
+          LazyMount.scheduleMount(() => {
+            this.performMount();
+          });
         }
       },
       {
-        // Prefetch margin: 800px ahead of viewport to avoid "pop-in"
-        rootMargin: "800px",
+        // Reduced to 300px to prevent large batches from entering queue at once
+        rootMargin: "300px 0px",
       },
     );
     this.observer.observe(this);
@@ -98,30 +123,30 @@ export class LazyMount extends LitElement {
   }
 
   private performMount() {
-    console.debug(`[LazyMount] Mounting: ${this.label} (queue depth: ${LazyMount.queue.length})`);
+    if (this.hasAppeared) return;
+
+    console.debug(`[LazyMount] Mounting: ${this.label} (queue left: ${LazyMount.queue.length})`);
+
     this.hasAppeared = true;
+    // We update 'content-visibility' to 'visible' briefly or keep 'auto'?
+    // 'auto' is best for performance, keeping it.
     this.requestUpdate();
   }
 
   createRenderRoot() {
-    return this; // Light DOM for style inheritance
+    return this;
   }
 
   render() {
     if (!this.hasAppeared) {
-      // Skeleton/Placeholder with subtle visual cue
+      // Placeholder
       return html`
         <div style="
-          min-height: ${this.minHeight}; 
-          display: flex; 
-          align-items: center; 
-          justify-content: center; 
+          height: ${this.minHeight}; 
           background: var(--c-surface-2, rgba(125,125,125,0.05)); 
           border-radius: var(--radius-m, 8px);
           margin-bottom: 1rem;
-          transition: opacity 0.3s;
-        ">
-        </div>
+        "></div>
       `;
     }
     return this.renderContent();
